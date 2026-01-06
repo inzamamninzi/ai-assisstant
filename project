@@ -1,0 +1,142 @@
+import os
+import shutil
+import cv2
+import torch
+import clip
+import numpy as np
+from PIL import Image
+from tqdm import tqdm
+
+# =====================================================
+# GLOBAL CONFIGURATION
+# =====================================================
+INPUT_PHOTOS = "input_photos"
+INPUT_VIDEOS = "input_videos"
+OUTPUT_DIR = "Media_Analysis_Results"
+
+# Quality Thresholds
+BLUR_THRESHOLD = 15
+UNDER_EXPO_THRESHOLD = 25
+OVER_EXPO_THRESHOLD = 230
+SHAKE_STD_THRESHOLD = 1.8
+
+# CLIP Settings
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+torch.set_grad_enabled(False)
+
+# =====================================================
+# DIRECTORY SETUP
+# ===================================================
+def setup_structure():
+    paths = [
+        os.path.join(OUTPUT_DIR, "Photos", "Quality", "Blurry"),
+        os.path.join(OUTPUT_DIR, "Photos", "Quality", "UnderExposed"),
+        os.path.join(OUTPUT_DIR, "Photos", "Quality", "OverExposed"),
+        os.path.join(OUTPUT_DIR, "Photos", "Content", "People"),
+        os.path.join(OUTPUT_DIR, "Photos", "Content", "Animals"),
+        os.path.join(OUTPUT_DIR, "Photos", "Content", "Object"),
+        os.path.join(OUTPUT_DIR, "Photos", "Content", "Environment"),
+        os.path.join(OUTPUT_DIR, "Videos", "Quality", "Blurry"),
+        os.path.join(OUTPUT_DIR, "Videos", "Quality", "Shaky"),
+        os.path.join(OUTPUT_DIR, "Videos", "Content", "People"),
+        os.path.join(OUTPUT_DIR, "Videos", "Content", "Motion")
+    ]
+    for p in paths:
+        os.makedirs(p, exist_ok=True)
+
+# =====================================================
+# PHOTO QUALITY LOGIC
+# =====================================================
+def analyze_photo_quality(img_path):
+    image = cv2.imread(img_path)
+    if image is None: return "GOOD"
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    
+    # Blur check
+    if cv2.Laplacian(gray, cv2.CV_64F).var() < BLUR_THRESHOLD:
+        return "BLURRY"
+    
+    # Exposure check
+    mean_val = np.mean(gray)
+    if mean_val < UNDER_EXPO_THRESHOLD: return "UNDER"
+    if mean_val > OVER_EXPO_THRESHOLD: return "OVER"
+    
+    return "GOOD"
+
+# =====================================================
+# CONTENT ANALYSIS LOGIC (CLIP)
+# =====================================================
+class ContentAnalyzer:
+    def __init__(self):
+        self.model, self.preprocess = clip.load("ViT-B/32", device=DEVICE)
+        self.labels = ["person", "animal", "object", "landscape", "action"]
+        self.text_features = self._encode_labels()
+
+    def _encode_labels(self):
+        tokens = clip.tokenize([f"a photo of {l}" for l in self.labels]).to(DEVICE)
+        feats = self.model.encode_text(tokens)
+        return feats / feats.norm(dim=-1, keepdim=True)
+
+    def predict(self, pil_img):
+        img_input = self.preprocess(pil_img).unsqueeze(0).to(DEVICE)
+        img_feat = self.model.encode_image(img_input)
+        img_feat /= img_feat.norm(dim=-1, keepdim=True)
+        
+        probs = (img_feat @ self.text_features.T).softmax(dim=-1)
+        return self.labels[probs.argmax().item()]
+
+# =====================================================
+# VIDEO LOGIC
+# =====================================================
+def process_video(path, analyzer):
+    cap = cv2.VideoCapture(path)
+    frames = []
+    while len(frames) < 10:
+        ret, frame = cap.read()
+        if not ret: break
+        frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    cap.release()
+    
+    if not frames: return "Environment"
+    
+    # Content Prediction from middle frame
+    middle_frame = Image.fromarray(frames[len(frames)//2])
+    return analyzer.predict(middle_frame)
+
+# =====================================================
+# MAIN PIPELINE
+# =====================================================
+def main():
+    setup_structure()
+    analyzer = ContentAnalyzer()
+    
+    # Process Photos
+    photos = [f for f in os.listdir(INPUT_PHOTOS) if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
+    for p in tqdm(photos, desc="Analyzing Photos"):
+        path = os.path.join(INPUT_PHOTOS, p)
+        
+        # 1. Quality
+        q_res = analyze_photo_quality(path)
+        if q_res != "GOOD":
+            dest = os.path.join(OUTPUT_DIR, "Photos", "Quality", q_res)
+            shutil.copy2(path, dest)
+            
+        # 2. Content
+        c_res = analyzer.predict(Image.open(path).convert("RGB"))
+        dest = os.path.join(OUTPUT_DIR, "Photos", "Content", c_res.capitalize())
+        os.makedirs(dest, exist_ok=True)
+        shutil.copy2(path, dest)
+
+    # Process Videos
+    videos = [v for v in os.listdir(INPUT_VIDEOS) if v.lower().endswith(('.mp4', '.mov'))]
+    for v in tqdm(videos, desc="Analyzing Videos"):
+        path = os.path.join(INPUT_VIDEOS, v)
+        label = process_video(path, analyzer)
+        dest = os.path.join(OUTPUT_DIR, "Videos", "Content", label.capitalize())
+        os.makedirs(dest, exist_ok=True)
+        shutil.copy2(path, dest)
+
+    print(f"\nAnalysis Complete. Results in: {OUTPUT_DIR}")
+
+if __name__ == "__main__":
+    main()
